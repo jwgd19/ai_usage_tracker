@@ -1,0 +1,15 @@
+# Local runtime database, tokens, exports & logs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite*
+*.token
+*.csv
+*.log
+/exports/
+.ai-context/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/

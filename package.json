@@ -1,0 +1,16 @@
+{
+  "name": "ai-usage-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Offline local usage tracker comparing GPT and Gemini ecosystems with zero external dependencies.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "scan": "node src/cli.mjs scan",
+    "report": "node src/cli.mjs report",
+    "status": "node src/cli.mjs status",
+    "test": "node --test tests/tests.mjs"
+  }
+}
