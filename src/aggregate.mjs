@@ -7,8 +7,7 @@ const DAY_MS = 86_400_000;
 export function floorToLocalBucket(ms, bucketKey) {
   const d = new Date(ms);
   if (bucketKey === '1h') {
-    d.setMinutes(0, 0, 0);
-    return d.getTime();
+    return ms - d.getMinutes() * 60000 - d.getSeconds() * 1000 - d.getMilliseconds();
   }
   if (bucketKey === '6h') {
     const h = Math.floor(d.getHours() / 6) * 6;
@@ -33,8 +32,7 @@ export function floorToLocalBucket(ms, bucketKey) {
 export function stepLocalBucket(bucketStartMs, bucketKey) {
   const d = new Date(bucketStartMs);
   if (bucketKey === '1h') {
-    d.setHours(d.getHours() + 1);
-    return d.getTime();
+    return bucketStartMs + HOUR_MS;
   }
   if (bucketKey === '6h') {
     d.setHours(d.getHours() + 6);
@@ -52,7 +50,7 @@ export function stepLocalBucket(bucketStartMs, bucketKey) {
 }
 
 export function getRangeBounds(rangeKey, nowMs, minDataMs, maxDataMs) {
-  const endMs = Math.max(nowMs, maxDataMs ?? nowMs);
+  const endMs = nowMs;
   if (rangeKey === '7d') return { startMs: endMs - 7 * DAY_MS, endMs };
   if (rangeKey === '30d') return { startMs: endMs - 30 * DAY_MS, endMs };
   if (rangeKey === '90d') return { startMs: endMs - 90 * DAY_MS, endMs };
@@ -74,8 +72,12 @@ function emptyHourlyTuple(hourStartMs) {
 export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
   const hourlyMap = new Map();
 
+  // Split just the three boundary hours so a rolling range can be exact
+  // without embedding individual timestamps in the offline report.
+  const cuts = [7, 30, 90].map(days => nowMs - days * DAY_MS);
   const getTuple = (ms) => {
-    const hourMs = Math.floor(ms / HOUR_MS) * HOUR_MS;
+    let hourMs = floorToLocalBucket(ms, '1h');
+    for (const cut of cuts) if (ms >= cut && hourMs < cut) hourMs = cut;
     let t = hourlyMap.get(hourMs);
     if (!t) {
       t = emptyHourlyTuple(hourMs);
@@ -102,6 +104,7 @@ export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
   const turnRows = db.prepare('SELECT at, source FROM turns ORDER BY at ASC').all();
   for (const row of turnRows) {
     const at = Number(row.at);
+    if (at > nowMs) continue;
     trackTime(at);
     const t = getTuple(at);
     if (row.source === 'gpt_codex') {
@@ -131,6 +134,7 @@ export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
 
   for (const row of tokenRows) {
     const at = Number(row.at);
+    if (at > nowMs) continue;
     trackTime(at);
     const t = getTuple(at);
     const uncached = Number(row.input_uncached ?? 0);
@@ -172,6 +176,7 @@ export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
   const hbRows = db.prepare('SELECT at, site FROM web_heartbeats ORDER BY at ASC').all();
   for (const row of hbRows) {
     const at = Number(row.at);
+    if (at > nowMs) continue;
     trackTime(at);
     const t = getTuple(at);
     if (row.site === 'gpt_web') {
@@ -185,6 +190,36 @@ export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
     }
   }
 
+  const webSync = {
+    gpt_web: { lastSyncAt: null, lastStatus: null, totalRuns: 0, lastAdded: 0, lastSkipped: 0 },
+    gemini_web: { lastSyncAt: null, lastStatus: null, totalRuns: 0, lastAdded: 0, lastSkipped: 0 },
+  };
+  const hasSyncTable = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_runs'")
+    .get();
+  if (hasSyncTable) {
+    const syncRows = db
+      .prepare(
+        'SELECT * FROM sync_runs ORDER BY finished_at ASC, rowid ASC',
+      )
+      .all();
+    for (const row of syncRows) {
+      const target = webSync[row.source];
+      if (!target) continue;
+      target.totalRuns += 1;
+      target.lastStatus = row.status;
+      target.lastError = row.error_code;
+      target.lastAttemptAt = Number(row.finished_at);
+      if (row.status === 'ok') {
+        target.verified = Boolean(row.coverage_checked);
+        target.lastSyncAt = Number(row.finished_at);
+        target.lastAdded = Number(row.turns_added ?? 0);
+        target.lastSkipped = Number(row.skipped_non_turns ?? 0);
+        webConnected[row.source] = true;
+      }
+    }
+  }
+
   const hourly = Array.from(hourlyMap.values()).sort((a, b) => a[0] - b[0]);
   const models = Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens);
 
@@ -193,6 +228,7 @@ export function extractHourlyDataset(db, { nowMs = Date.now() } = {}) {
     minAt,
     maxAt,
     webConnected,
+    webSync,
     sourceCounts,
     models,
     hourly,
@@ -208,8 +244,7 @@ export function aggregateBuckets(dataset, { rangeKey = '30d', bucketKey = '1d', 
   const indexByStart = new Map();
 
   let cursor = firstBucketStart;
-  let guard = 0;
-  while (cursor <= lastBucketStart && guard < 100_000) {
+  while (cursor <= lastBucketStart) {
     const next = stepLocalBucket(cursor, bucketKey);
     const bucket = {
       startMs: cursor,
@@ -238,12 +273,12 @@ export function aggregateBuckets(dataset, { rangeKey = '30d', bucketKey = '1d', 
     indexByStart.set(cursor, buckets.length);
     buckets.push(bucket);
     cursor = next;
-    guard += 1;
+
   }
 
   const summary = {
-    rangeStartMs: firstBucketStart,
-    rangeEndMs: buckets.length ? buckets[buckets.length - 1].endMs : endMs,
+    rangeStartMs: startMs,
+    rangeEndMs: endMs,
     turns: {
       gpt_codex: 0,
       gpt_web: 0,
@@ -263,7 +298,7 @@ export function aggregateBuckets(dataset, { rangeKey = '30d', bucketKey = '1d', 
 
   for (const row of dataset.hourly) {
     const hourMs = row[0];
-    if (hourMs < firstBucketStart || hourMs >= summary.rangeEndMs) continue;
+    if ((rangeKey !== 'all' && hourMs < startMs) || hourMs > endMs) continue;
     const bStart = floorToLocalBucket(hourMs, bucketKey);
     const idx = indexByStart.get(bStart);
     if (idx === undefined) continue;
@@ -376,5 +411,20 @@ export function getDatabaseOverview(db) {
     .prepare('SELECT site, COUNT(*) AS count, MAX(at) AS last_at FROM web_heartbeats GROUP BY site')
     .all();
 
-  return { turns, tokens, cursors, heartbeats };
+  const hasSyncTable = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_runs'")
+    .get();
+  const syncRuns = hasSyncTable
+    ? db
+        .prepare(
+          `SELECT source,
+                  COUNT(*) AS runs,
+                  MAX(CASE WHEN status = 'ok' THEN finished_at END) AS last_ok_at,
+                  SUM(turns_added) AS total_added
+           FROM sync_runs GROUP BY source`,
+        )
+        .all()
+    : [];
+
+  return { turns, tokens, cursors, heartbeats, syncRuns };
 }

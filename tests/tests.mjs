@@ -4,16 +4,261 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
+import { shortHash, sha256Hex } from '../src/scanners/common.mjs';
+import { collectGeminiPages, injectedChatGptExtractor, injectedGeminiActivityScraper, reconcileHistory, syncDue, runFullSync } from '../extension/background.js';
+import { renderReportHtml } from '../src/report.mjs';
 
 import { openDatabase } from '../src/db.mjs';
 import { scanCodexSessions } from '../src/scanners/codex.mjs';
 import { scanAntigravityLogs } from '../src/scanners/antigravity.mjs';
 import { aggregateBuckets, extractHourlyDataset } from '../src/aggregate.mjs';
 import { generateReportFile } from '../src/report.mjs';
+import { createBridgeServer, validateSyncPayload } from '../src/bridge.mjs';
+import {
+  classifyGeminiActivityText,
+  parseActivityDateHeader,
+  parseActivityTime,
+  parseGeminiActivityCards,
+} from '../extension/gemini_parser.js';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ai-usage-tracker-${prefix}-`));
 }
+
+test('Antigravity migrates copied V2 history once and keeps separate branch work', () => {
+  const root = makeTempDir('branch');
+  const db = openDatabase(':memory:');
+  try {
+    const at = 1797730000000;
+    const input = { type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, created_at: at, text: 'sample' };
+    const reply = { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at, input_tokens: 40, output_tokens: 10 };
+    for (const branch of ['a', 'b']) {
+      const rel = branch + '/.system_generated/logs/transcript.jsonl';
+      const file = path.join(root, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, [input, { ...reply, extra: branch }].map(v => JSON.stringify(v)).join('\n') + '\n');
+      const h = sha256Hex('file:gemini_antigravity:' + rel);
+      const legacy = key => shortHash('gemini_antigravity:' + h + ':' + key, 32);
+      db.prepare("INSERT INTO turns VALUES(?,?,'gemini','gemini_antigravity',NULL,NULL)").run(legacy('turn:step:1'), at);
+      db.prepare("INSERT INTO token_usage VALUES(?,?,'gemini','gemini_antigravity',NULL,40,0,10,NULL)").run(legacy('tok:step:2'), at);
+      const stat = fs.statSync(file);
+      db.prepare("INSERT INTO cursors VALUES(?,'gemini_antigravity',?,?,?,?)").run(h, stat.size, Math.trunc(stat.mtimeMs), stat.size, '{"lineCount":2}');
+    }
+    db.prepare("INSERT INTO turns VALUES('keep',?,'gemini','gemini_web',NULL,NULL)").run(at);
+    scanAntigravityLogs(db, root);
+    assert.equal(db.prepare('SELECT count(*) n FROM turns').get().n, 2);
+    assert.equal(db.prepare('SELECT count(*) n FROM token_usage').get().n, 1);
+    assert.equal(scanAntigravityLogs(db, root).filesScanned, 0);
+    for (const branch of ['a', 'b']) {
+      fs.appendFileSync(path.join(root, branch, '.system_generated/logs/transcript.jsonl'),
+        [{ ...input, step_index: 3, text: branch }, { ...reply, step_index: 4 }].map(v => JSON.stringify(v)).join('\n') + '\n');
+    }
+    const added = scanAntigravityLogs(db, root);
+    assert.equal(added.turnsAdded, 2);
+    assert.equal(added.tokenRowsAdded, 2);
+    assert.equal(db.prepare("SELECT source FROM turns WHERE id='keep'").get().source, 'gemini_web');
+  } finally { db.close(); cleanupTempDir(root); }
+});
+
+test('Generated HTML and backend agree at exact rolling cutoffs for all granularities', () => {
+  const db = openDatabase(':memory:');
+  try {
+    const nowMs = new Date(2026, 11, 19, 22, 54, 14).getTime();
+    const timestamps = [nowMs, nowMs + 1];
+    for (const days of [7, 30, 90]) {
+      const cut = nowMs - days * 86400000;
+      timestamps.push(cut - 1, cut, cut + 1);
+    }
+    for (const at of timestamps) {
+      db.prepare("INSERT INTO turns VALUES(?,?,'gpt','gpt_web',NULL,NULL)").run(String(at), at);
+      db.prepare("INSERT INTO token_usage VALUES(?,?,'gemini','gemini_antigravity',NULL,1,2,3,NULL)").run(String(at), at);
+    }
+    const data = extractHourlyDataset(db, { nowMs });
+    const script = renderReportHtml(data).split('<script>')[1].split('</script>')[0];
+    new Function(script);
+    const calculate = new Function('DATA', 'state', 'const DAY_MS=86400000;' +
+      script.slice(script.indexOf('const HOUR_MS'), script.indexOf('function getSeriesConfig')) + 'return aggregate();');
+    for (const [range, count] of [['7d',3], ['30d',6], ['90d',9], ['all',10]]) {
+      for (const bucket of ['1h', '6h', '1d', '1w']) {
+        const { totals, buckets } = calculate(data, { range, bucket });
+        assert.equal(totals.gpt_total_turns, count);
+        assert.equal(totals.gem_tokens_total, count * 6);
+        assert.equal(buckets.reduce((n, b) => n + b.gpt_web_turns, 0), count);
+        assert.equal(aggregateBuckets(data, { rangeKey: range, bucketKey: bucket }).summary.turns.all_total, count);
+      }
+    }
+  } finally { db.close(); }
+});
+
+test('Gemini scroll uses local dates, preserves same-minute prompts and identifies incomplete pages', async () => {
+  const now = new Date(2026, 11, 19, 22);
+  const cutoff = +now - 7 * 86400000;
+  assert.deepEqual(parseActivityDateHeader('14 Dec 2026', now), { year: 2026, month: 11, day: 14 });
+  assert.equal(parseActivityDateHeader('Feb 30', now), null);
+  const card = { dateHeader: 'Dec 14', timeText: '5:30 PM', cardText: 'Prompted sample' };
+  const collect = (reader, steps = 8) => collectGeminiPages(async i => ({ status: 'ok', cards: reader(i) }), cutoff, +now, steps);
+  const result = await collect(i => i ? [{ ...card, dateHeader: 'Dec 10' }] : [card, card]);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.turns.length, 2);
+  assert.equal((await collect(() => [])).errorCode, 'partial_empty_page');
+  assert.equal((await collect(() => [card])).errorCode, 'partial_scroll_stalled');
+  assert.equal((await collect(() => [card], 1)).errorCode, 'partial_scroll_limit');
+  assert.equal((await collect(() => [{ ...card, timeText: '' }, { ...card, dateHeader: 'Dec 10' }])).errorCode, 'partial_invalid_time');
+});
+
+test('Gemini distinguishes a hidden pager from an explicit end and HTTP throttling', async () => {
+  const now = Date.now();
+  const read = extra => collectGeminiPages(async () => ({
+    status: 'ok', more: false, cards: [{ dateHeader: 'Yesterday', timeText: '12:10', cardText: 'Prompted sample' }],
+    ...extra,
+  }), now - 90 * 86400000, now, 12);
+  assert.equal((await read({})).errorCode, 'partial_history_unverified');
+  assert.equal((await read({ endLabel: true })).status, 'ok');
+  const limited = await read({ httpError: 429 });
+  assert.equal(limited.errorCode, 'partial_activity_http_429');
+  assert.equal(limited.turns.length, 1);
+});
+
+test('Gemini accepts stable hidden pagination only after actual list growth with complete counts', async () => {
+  const now = Date.now();
+  const card = { dateHeader: 'Yesterday', timeText: '12:10', cardText: 'Prompted sample' };
+  const run = (extra = {}, grow = true) => collectGeminiPages(async i => i === 0 ? {
+    status: 'ok', action: 'load_more', more: true, cards: [card],
+  } : {
+    status: 'ok', buttonState: 'hidden', more: false, busy: false, httpError: 0,
+    retryButton: false, cards: grow ? [card, card] : [card], details: grow ? 2 : 1, ...extra,
+  }, now - 90 * 86400000, now, 14);
+  const complete = await run();
+  assert.equal(complete.status, 'ok');
+  assert.equal(complete.historyEnd, true);
+  assert.equal((await run({}, false)).status, 'error');
+  for (const failure of [{ details: 1 }, { busy: true }, { retryButton: true }, { httpError: 500 },
+    { buttonState: 'disabled' }, { buttonState: 'absent' }]) {
+    assert.equal((await run(failure)).status, 'error');
+  }
+});
+
+test('Only a matching verified local run clears the previous Gemini full retry', () => {
+  const error = 'partial_history_unverified';
+  const finishedAt = Date.now();
+  const last = { gpt_web: { at: 8 }, gemini_web: { error, seen: 3, skipped: 1, retryFull: true } };
+  const diag = { error, finishedAt, cards: 4, details: 4, seen: 3, loads: 1, oldest: 1,
+    buttonState: 'hidden', more: false, invalid: 0, busy: false, retryButton: false, httpError: 0 };
+  const server = { lastStatus: 'ok', lastSyncAt: finishedAt, verified: true };
+  assert.equal(reconcileHistory(last, diag, { ...server, lastSyncAt: finishedAt - 1 }), null);
+  assert.equal(reconcileHistory(last, { ...diag, invalid: 1 }, server), null);
+  const fixed = reconcileHistory(last, diag, server);
+  assert.equal(fixed.lastSync.gpt_web, last.gpt_web);
+  assert.equal(fixed.geminiDiagnostic.historyEnd, true);
+  assert.equal(fixed.lastSync.gemini_web.retryFull, false);
+  assert.equal(syncDue(fixed.lastSync.gemini_web, finishedAt + 86400000, 7), false);
+  assert.equal(syncDue(fixed.lastSync.gemini_web, finishedAt + 7 * 86400000, 7), true);
+  assert.equal(reconcileHistory(fixed.lastSync, diag, server), null);
+});
+
+test('Gemini paginates the inner list, avoids repeated clicks while waiting and ignores activity controls', () => {
+  const container = { scrollTop: 0, scrollHeight: 500, clientHeight: 100 };
+  let clicks = 0;
+  const more = {
+    parentElement: container, textContent: 'Load more', closest: () => null,
+    getAttribute: () => null, scrollIntoView() {}, click() { clicks++; },
+  };
+  const doc = {
+    documentElement: { scrollHeight: 100 },
+    querySelector: () => null,
+    querySelectorAll: selector => selector.startsWith('button,') ? [
+      { ...more, closest: () => true, click() { assert.fail('clicked an activity control'); } }, more,
+    ] : [],
+  };
+  doc.body = doc;
+  const simulate = new Function('document', 'window', 'getComputedStyle', 'location',
+    'return (' + injectedGeminiActivityScraper.toString() + ')');
+  const read = simulate(doc, { scrollTo() {} }, () => ({ overflowY: 'auto' }), { href: 'https://myactivity.google.com/' });
+  assert.equal(read(-1, false).action, 'load_more');
+  assert.equal(container.scrollTop, 500);
+  assert.equal(read(0, false).action, 'wait');
+  more.checkVisibility = () => false;
+  assert.equal(read(0, true).buttonState, 'hidden');
+  assert.equal(clicks, 1);
+});
+
+test('GPT flags truncated listings and failed conversation details', async t => {
+  let status = 200;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.includes('session')) return Response.json({ accessToken: 'sample' });
+    if (url.includes('conversations?')) return Response.json({ items: ['a','b'].map(id => ({ id, update_time: 100 })), total: 2 });
+    return Response.json({ mapping: { a: {} } }, { status });
+  });
+  assert.equal((await injectedChatGptExtractor(0, 1)).errorCode, 'partial_conversation_limit');
+  status = 500;
+  assert.equal((await injectedChatGptExtractor(0, 2)).errorCode, 'partial_detail_http_500');
+});
+
+test('Gemini alone checkpoints hashed events and reports the failing stage without leaking exceptions', async t => {
+  const storage = { settings: { token: 'sample' }, lastSync: { gpt_web: { at: 42 }, gemini_web: { at: 15 } } };
+  const sent = [], checkpoints = [];
+  let page = 0;
+  globalThis.chrome = {
+    storage: { local: { get: async () => storage, set: async data => {
+      if (data.geminiCheckpoint) checkpoints.push(structuredClone(data.geminiCheckpoint));
+      Object.assign(storage, structuredClone(data));
+    } } },
+    runtime: {}, action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+    tabs: {
+      create: async () => ({ id: 1 }), remove: async () => {},
+      onUpdated: { addListener() {}, removeListener() {} },
+      get: async (id, cb) => cb ? cb({ status: 'complete' }) : {},
+    },
+    scripting: { executeScript: async () => {
+      if (page++) throw Error('Cannot access contents of private-url');
+      return [{ result: { status: 'ok', cards: [
+        { dateHeader: 'Yesterday', timeText: '5:30 PM', cardText: 'Prompted private-text' },
+      ] } }];
+    } },
+  };
+  t.after(() => { delete globalThis.chrome; });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.body) sent.push(JSON.parse(options.body));
+    return Response.json({ report_refreshed: true });
+  });
+  const result = await runFullSync({ geminiOnly: true, forceLookbackDays: 90 });
+  assert.equal(result.ok, false);
+  assert.equal(result.refreshed, true);
+  assert.deepEqual(sent.map(s => s.source), ['gemini_web']);
+  assert.equal(sent[0].lookback_days, 90);
+  assert.equal(sent[0].error_code, 'partial_inject_access_denied');
+  assert.equal(sent[0].turns.length, 1);
+  assert.equal(storage.geminiDiagnostic.page, 2);
+  assert.equal(storage.lastSync.gpt_web.at, 42);
+  assert.equal(storage.lastSync.gemini_web.at, 15);
+  assert.deepEqual(checkpoints[0].turns, sent[0].turns);
+  assert.equal(storage.geminiCheckpoint, null);
+  assert.doesNotMatch(JSON.stringify([storage, checkpoints, sent]), /private-/);
+});
+
+test('A failed Gemini tab still saves GPT and refreshes once, without advancing Gemini', async t => {
+  const storage = { settings: { token: 'sample' }, lastSync: { gemini_web: { at: 123 } } };
+  const requests = [];
+  globalThis.chrome = {
+    storage: { local: { get: async () => storage, set: async obj => Object.assign(storage, obj) } },
+    action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+    tabs: { query: async () => [{ id: 1 }], create: async () => { throw Error('tab unavailable'); } },
+    scripting: { executeScript: async () => [{ result: { status: 'ok', turns: [] } }] },
+  };
+  t.after(() => { delete globalThis.chrome; });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push(options.body ? JSON.parse(options.body) : new URL(url).pathname);
+    return Response.json({ report_refreshed: true });
+  });
+  const result = await runFullSync();
+  assert.equal(result.ok, false);
+  assert.equal(result.refreshed, true);
+  assert.equal(requests[0].coverage_checked, true);
+  assert.equal(requests[1].status, 'error');
+  assert.equal(storage.lastSync.gemini_web.at, 123);
+  assert.equal(requests[2], '/report/refresh');
+  assert.equal(requests.length, 3);
+});
 
 function cleanupTempDir(dir) {
   try {
@@ -349,8 +594,202 @@ test('Aggregation and offline HTML report generation obey CSP, theme, palette, a
     const htmlWithoutSvgNs = html.replaceAll('http://www.w3.org/2000/svg', '');
     assert.equal(/https?:\/\//i.test(htmlWithoutSvgNs), false);
 
+    // Also verify latest/report.html is written
+    assert.ok(fs.existsSync(path.join(exportsDir, 'latest', 'report.html')));
+
     db.close();
   } finally {
+    cleanupTempDir(tmp);
+  }
+});
+
+test('Gemini My Activity parser accurately filters non-turn feedback events and resolves dates', () => {
+  assert.equal(classifyGeminiActivityText('Prompted Explain quantum entanglement'), 'turn');
+  assert.equal(classifyGeminiActivityText('Talked with Gemini Live'), 'turn');
+  assert.equal(classifyGeminiActivityText('Cleared previous feedback'), 'skip');
+  assert.equal(classifyGeminiActivityText('Gave positive feedback'), 'skip');
+  assert.equal(classifyGeminiActivityText('Deleted Gemini Apps activity'), 'skip');
+  assert.equal(classifyGeminiActivityText('Created a Gem'), 'skip');
+
+  // Year rollover test: reading "Dec 28" in early January
+  const janNow = new Date(2027, 0, 3, 10, 0, 0);
+  assert.deepEqual(parseActivityDateHeader('Dec 28', janNow), { year: 2026, month: 11, day: 28 });
+  assert.deepEqual(parseActivityDateHeader('Today', janNow), { year: 2027, month: 0, day: 3 });
+  assert.deepEqual(parseActivityDateHeader('Yesterday', janNow), { year: 2027, month: 0, day: 2 });
+  assert.deepEqual(parseActivityTime('9:42 PM'), { hours: 21, minutes: 42, seconds: 0 });
+  assert.deepEqual(parseActivityTime('12:05 AM'), { hours: 0, minutes: 5, seconds: 0 });
+
+  const nowMs = new Date(2026, 11, 19, 22, 0, 0).getTime();
+  const cutoffMs = nowMs - 7 * 86_400_000;
+  const parsed = parseGeminiActivityCards(
+    [
+      { dateHeader: 'Today', cardText: 'Prompted first question', timeText: '8:15 PM' },
+      { dateHeader: 'Today', cardText: 'Cleared previous feedback', timeText: '8:10 PM' },
+      { dateHeader: 'Yesterday', cardText: 'Prompted second question', timeText: '11:30 AM' },
+      { dateHeader: '2026-10-01', cardText: 'Prompted old outside cutoff', timeText: '9:00 AM' },
+    ],
+    { cutoffMs, nowMs },
+  );
+
+  assert.equal(parsed.turns.length, 2);
+  assert.equal(parsed.skippedNonTurns, 1);
+  assert.ok(parsed.turns[0].at > parsed.turns[1].at);
+});
+
+test('Bridge payload validator rejects disallowed text/URL fields and non-hex IDs', () => {
+  const now = Date.now();
+  assert.equal(
+    validateSyncPayload({ source: 'gpt_web', prompt: 'leaked text', turns: [] }, now).ok,
+    false,
+  );
+  assert.equal(
+    validateSyncPayload(
+      {
+        source: 'gpt_web',
+        turns: [{ id: 'a'.repeat(32), at: now, text: 'leaked' }],
+      },
+      now,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateSyncPayload(
+      {
+        source: 'gpt_web',
+        turns: [{ id: 'not-a-hex-hash-could-be-text', at: now }],
+      },
+      now,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateSyncPayload(
+      {
+        source: 'gemini_web',
+        turns: [{ id: '0123456789abcdef0123456789abcdef', at: now }],
+      },
+      now,
+    ).ok,
+    true,
+  );
+});
+
+test('Bridge HTTP server enforces auth, origin, query ban, whitelist, idempotent sync, and report refresh', async () => {
+  const tmp = makeTempDir('bridge');
+  const config = {
+    dbPath: path.join(tmp, 'test.sqlite'),
+    exportsDir: path.join(tmp, 'exports'),
+    tokenPath: path.join(tmp, 'bridge.token'),
+    pidPath: path.join(tmp, 'bridge.pid'),
+    codexSessionsDir: path.join(tmp, 'codex_none'),
+    antigravityBrainDir: path.join(tmp, 'agy_none'),
+    bridgeHost: '127.0.0.1',
+    bridgePort: 0,
+  };
+
+  const { server, token } = createBridgeServer(config, { scanLocalOnRefresh: false });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Unauthorized without token
+    const rUnauth = await fetch(`${baseUrl}/health`);
+    assert.equal(rUnauth.status, 401);
+
+    // 2. Reject token in URL query string
+    const rQuery = await fetch(`${baseUrl}/health?token=${token}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(rQuery.status, 400);
+
+    // 3. Reject non-extension Origin
+    const rBadOrigin = await fetch(`${baseUrl}/health`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'https://evil.example',
+      },
+    });
+    assert.equal(rBadOrigin.status, 403);
+
+    // 4. Reject sensitive fields in sync payload
+    const rBadField = await fetch(`${baseUrl}/sync/turns`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        source: 'gpt_web',
+        turns: [{ id: 'a'.repeat(32), at: Date.now(), url: 'https://chatgpt.com/c/secret' }],
+      }),
+    });
+    assert.equal(rBadField.status, 400);
+
+    // 5. Valid sync payload -> inserts turns, records sync_runs, refreshes latest report
+    const now = Date.now() - 60_000;
+    const validBody = {
+      sync_id: 'f'.repeat(32),
+      source: 'gemini_web',
+      status: 'ok',
+      started_at: now,
+      finished_at: now + 1000,
+      lookback_days: 90,
+      skipped_non_turns: 3,
+      refresh_report: true,
+      turns: [
+        { id: '1'.repeat(32), at: now - 3600_000, session_hash: null, model: null },
+        { id: '2'.repeat(32), at: now - 1800_000, session_hash: null, model: null },
+      ],
+    };
+
+    const rOk1 = await fetch(`${baseUrl}/sync/turns`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(validBody),
+    });
+    assert.equal(rOk1.status, 200);
+    const j1 = await rOk1.json();
+    assert.equal(j1.ok, true);
+    assert.equal(j1.turns_added, 2);
+    assert.equal(j1.skipped_non_turns, 3);
+    assert.equal(j1.report_refreshed, true);
+    assert.ok(fs.existsSync(path.join(config.exportsDir, 'latest', 'report.html')));
+
+    // 6. Duplicate resend is 100% idempotent (turns_added === 0)
+    const rOk2 = await fetch(`${baseUrl}/sync/turns`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ...validBody, sync_id: 'e'.repeat(32), refresh_report: false }),
+    });
+    assert.equal(rOk2.status, 200);
+    const j2 = await rOk2.json();
+    assert.equal(j2.turns_added, 0);
+
+    // 7. Health endpoint reflects synced gemini_web status
+    const rHealth = await fetch(`${baseUrl}/health`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'chrome-extension://abcdefghijklmnop',
+      },
+    });
+    assert.equal(rHealth.status, 200);
+    const health = await rHealth.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.source_counts.gemini_web.turns, 2);
+    assert.ok(health.web_sync.gemini_web.lastSyncAt > 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     cleanupTempDir(tmp);
   }
 });

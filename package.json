@@ -1,6 +1,6 @@
 {
   "name": "ai-usage-tracker",
-  "version": "0.1.0",
+  "version": "0.2.1-1",
   "private": true,
   "type": "module",
   "description": "Offline local usage tracker comparing GPT and Gemini ecosystems with zero external dependencies.",

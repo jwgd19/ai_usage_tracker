@@ -31,5 +31,13 @@ export function resolveConfig(overrides = {}) {
       path.join(homeDir, '.gemini', 'antigravity', 'brain'),
     bridgeHost: '127.0.0.1',
     bridgePort: Number(overrides.bridgePort ?? process.env.AI_USAGE_BRIDGE_PORT ?? 47831),
+    tokenPath:
+      overrides.tokenPath ??
+      process.env.AI_USAGE_TOKEN_PATH ??
+      path.join(rootDir, 'bridge.token'),
+    pidPath:
+      overrides.pidPath ??
+      process.env.AI_USAGE_PID_PATH ??
+      path.join(rootDir, 'bridge.pid'),
   };
 }

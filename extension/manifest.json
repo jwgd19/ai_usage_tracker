@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "AI Usage Tracker Sync",
+  "version": "0.2.1.1",
+  "description": "Privacy-first weekly & on-demand sync of GPT and Gemini web/app turn timestamps to local AI Usage Tracker.",
+  "permissions": [
+    "storage",
+    "alarms",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*",
+    "https://myactivity.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI Usage Tracker Sync"
+  }
+}

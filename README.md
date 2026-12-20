@@ -1,41 +1,65 @@
 # AI Usage Tracker（GPT vs Gemini 本地离线用量对比）
 
-轻量、纯本地离线运行的 Windows 工具，零第三方依赖（基于 Node.js 24+ 内置 SQLite 与 `zlib`），用来长期统计并可视化对比 **GPT（青绿色系）** 与 **Gemini（蓝紫色系）** 两大生态的使用情况。
+轻量、纯本地离线运行的 Windows 工具，零第三方依赖（基于 Node.js 24+ 内置 SQLite、`zlib` 与 `http`），用来长期统计并可视化对比 **GPT（青绿色系）** 与 **Gemini（蓝紫色系）** 两大生态（编程端 + 网页/手机 App 端）的使用情况。
 
-## 快速使用（V1）
+## V2.1.1 单独排查 Gemini
 
+点击扩展里的 **仅 Gemini 回溯 90 天**。它会在前台打开已配置账号的活动页，通过列表滚动和 Load more 分页。等待活动页自动关闭即可。此操作跳过 ChatGPT 网页采集和其他待传队列，报告刷新时仍会扫描本地编程日志。
+
+扩展显示采集阶段、读取次数、分页请求数、活动数量、最早时间及错误码。每批新识别的活动先以哈希和时间戳保存在扩展本地，结束后统一写入 SQLite。异常时也会提交已识别记录。如果浏览器中断，下次同步先尝试恢复暂存数据。未完整回溯不会推进上次成功时间。列表实际翻页增长后，若分页按钮持续隐藏、卡片与详情及分类计数一致且无加载、解析或请求错误，扩展会显示「已同步至历史起点」。定时同步只处理已到期或需要重试的来源。
+
+- `partial_scroll_stalled` 表示仍有分页入口但列表停止增长。`partial_history_unverified` 表示没有可见的下一页，也没有明确的历史结束提示。
+- `partial_layout_mismatch` 表示详情入口比解析到的卡片多。`partial_invalid_time` 表示有提问无法确定时间。
+- `google_signin_required` 和 `google_challenge` 分别表示发现登录跳转或验证页面标志。遇到验证请在浏览器中自行处理。
+- `tab_closed`、`inject_access_denied` 等表示具体失败阶段和异常类别。为避免泄露内容不保存原始异常文本。
+
+## V2.1 升级与统计口径
+
+- 升级前备份 SQLite。首次扫描会重读可用的 Antigravity 日志，合并跨会话复制的相同输入和关联步骤用量，保留 Web 历史及已无法读取的旧记录。
+- 重启本机接收器，在 Chrome 扩展管理页重新加载扩展。升级后的首次同步会重新检查最近 90 天，沿用既有网页记录 ID。
+- 报告以生成时刻为终点，分别回溯 7、30、90 个 24 小时。改变图表粒度不会扩大统计范围。底部来源和模型汇总为全部历史。
+- ChatGPT 列表截断、详情缺失或 Gemini 页面未滚动到截止时间时，会保留已识别的记录并提示部分同步。未完成的来源不会推进上次成功时间。历史少于回溯窗口且无明确结束标记时，也会保守提示未验证。
+- 同步结束后统一刷新报告。离线补传时按批刷新。网页端数据取决于账号内可见的历史，无法保证覆盖删除、临时对话或未保存的活动。
+
+## 快速上手
+
+### 1. 纯本地编程端对比（V1）
 1. 直接双击项目根目录的 **`Report.cmd`**。
-2. 程序会自动只读增量扫描本机的：
-   - **GPT Codex**（`~/.codex/sessions/*.jsonl` 与 `.jsonl.zst`）
-   - **Gemini Antigravity**（`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`）
-3. 随后在 `exports/report-YYYYMMDD-HHMMSS/report.html` 生成纯离线交互报告，并用默认浏览器自动打开。
+2. 程序会自动只读增量扫描本机的 **GPT Codex**（`~/.codex/sessions`）与 **Gemini Antigravity**（`~/.gemini/antigravity/brain`），在 `exports/latest/report.html`（及时间戳归档目录）生成纯离线交互报告并用默认浏览器打开。
 
-## 报告功能说明
+### 2. 开启网页 + 手机 App 自动同步（V2）
+1. 双击 **`EnableAutoStart.cmd`**（一键注册当前用户级无黑框开机静默自启，并立即启动本机 `127.0.0.1:47831` 接收器；如只需临时启动可改用 `Start.cmd`）。
+2. 双击 **`WebToken.cmd`**，将自动生成的 256-bit 本机鉴权密钥复制到剪贴板。
+3. 在 Chrome 地址栏打开 `chrome://extensions`，开启右上角 **开发者模式** → 点 **加载已解压的扩展程序** → 选择本项目的 `extension` 文件夹。
+4. 点开扩展弹窗：
+   - 粘贴密钥；
+   - 如果主力 Gemini 账号不是 Chrome 默认账号，填写对应的 **Google 账号索引（`/u/N/`）**；
+   - 点 **保存配置并测试连接**，确认右上角显示「本机已连接」；
+   - 首次点 **「回溯 90 天」** 完成历史同步！之后扩展会**每周自动同步一次**并自动刷新 `exports/latest/report.html`，平时也可随时点 **「立即同步并更新报告」**。
 
-- **时间范围**：`7 天 / 30 天 / 90 天 / 全部`
-- **聚合粒度**：`每小时 / 每 6 小时 / 每天 / 每周`
-- **统计指标**：
-  - **交互次数（默认）**：按用户主动发起的对话轮次（User Turns）计数，排除编程 Agent 内部工具调用和子代理自动步骤。
-  - **消耗 Token**：默认显示**总 Token（含缓存）**，可一键切换**不含缓存**；仅统计拥有本地精确日志的编程端，网页端绝不估算。
-- **展示维度**：`总览 Total`（GPT vs Gemini）或 `分端 Granular`（4 条同色系深浅线）。
-- **主题外观**：默认浅色清爽风，右上角支持一键切换深色模式。
+## 报告与脚本说明
+
+- `Report.cmd`：增量扫描本地日志并打开最新离线报告
+- `Start.cmd` / `Stop.cmd` / `Status.cmd`：手动启停与查看接收器及数据库状态
+- `WebToken.cmd`：一键复制本机鉴权密钥
+- `EnableAutoStart.cmd` / `DisableAutoStart.cmd`：开启 / 关闭 Windows 静默开机自启
 
 ## 常用命令
 
 ```powershell
-# 仅增量扫描本地日志
-npm run scan
-
-# 扫描并生成离线报告（不自动弹窗可加 --no-open）
-node src/cli.mjs report --no-open
-
-# 查看数据库统计摘要
+# 查看本机接收器与数据库统计摘要
 npm run status
 
-# 运行离线单元测试（仅使用临时合成样本，不读取真实日志）
+# 仅扫描本地编程端日志
+npm run scan
+
+# 生成报告但不自动打开浏览器
+node src/cli.mjs report --no-open
+
+# 运行全套离线单元测试（仅使用临时合成样本，绝不读取真实日志）
 npm test
 ```
 
 ## 隐私说明
 
-所有统计数据保存在本地 `usage.sqlite`（已加入 `.gitignore`），绝不采集或存储任何对话正文、提示词、AI 回复、思考文本、网页标题、URL、Cookie 或本机绝对路径。详见 [PRIVACY.md](./PRIVACY.md)。
+所有数据保存在本地 `usage.sqlite`（以及 `bridge.token`、`bridge.pid`、`exports/`，均已加入 `.gitignore`）。网页同步需要联网访问本人已登录的服务。扩展在浏览器内存中识别活动和计算哈希，仅向本机接收器发送时间戳、哈希、可用的模型标识及同步统计。正文不会写入跟踪器数据库或报告。详见 [PRIVACY.md](./PRIVACY.md)。

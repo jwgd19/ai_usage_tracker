@@ -5,6 +5,7 @@ import { openDatabase } from './db.mjs';
 import { scanAllLocalLogs } from './scanners/index.mjs';
 import { getDatabaseOverview } from './aggregate.mjs';
 import { generateReportFile } from './report.mjs';
+import { ensureBridgeToken, startBridgeDaemon } from './bridge.mjs';
 
 function openInDefaultBrowser(filePath) {
   if (process.platform === 'win32') {
@@ -64,9 +65,10 @@ function cmdReport(config, { openBrowser = true } = {}) {
     reportPath = generated.reportPath;
     const sc = generated.dataset.sourceCounts;
     console.log(
-      `[Report] 已汇总：GPT Codex ${formatNum(sc.gpt_codex.turns)} 轮 / Gemini Antigravity ${formatNum(sc.gemini_antigravity.turns)} 轮`,
+      `[Report] 已汇总：GPT Codex ${formatNum(sc.gpt_codex.turns)} 轮 / GPT Web&App ${formatNum(sc.gpt_web.turns)} 轮 / Gemini Antigravity ${formatNum(sc.gemini_antigravity.turns)} 轮 / Gemini Web&App ${formatNum(sc.gemini_web.turns)} 轮`,
     );
     console.log(`[Report] 离线报告已生成：${reportPath}`);
+    console.log(`[Report] 固定最新入口：${generated.latestReportPath}`);
   } finally {
     readDb.close();
   }
@@ -101,9 +103,47 @@ function cmdStatus(config) {
     for (const row of overview.cursors) {
       console.log(`  - ${row.source}: ${row.files} 个文件`);
     }
+    if (overview.syncRuns && overview.syncRuns.length > 0) {
+      console.log('网页/手机端同步记录 (sync_runs):');
+      for (const row of overview.syncRuns) {
+        const lastStr = row.last_ok_at ? new Date(row.last_ok_at).toLocaleString() : '尚未成功';
+        console.log(`  - ${row.source}: 共 ${row.runs} 次，累计新增 ${formatNum(row.total_added)} 轮，最近成功：${lastStr}`);
+      }
+    }
   } finally {
     db.close();
   }
+}
+
+async function cmdBridgeStatus(config) {
+  const token = fs.existsSync(config.tokenPath) ? fs.readFileSync(config.tokenPath, 'utf8').trim() : '';
+  if (!token) {
+    console.log('[Bridge] 尚未生成密钥文件（bridge.token），接收器未启动。');
+    return;
+  }
+  try {
+    const res = await fetch(`http://${config.bridgeHost}:${config.bridgePort}/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      console.log(`[Bridge] 运行中：http://${config.bridgeHost}:${data.port}`);
+      const gs = data.web_sync?.gpt_web?.lastSyncAt;
+      const ms = data.web_sync?.gemini_web?.lastSyncAt;
+      console.log(`  - GPT Web & App 最近同步：${gs ? new Date(gs).toLocaleString() : '尚未同步'}`);
+      console.log(`  - Gemini Web & App 最近同步：${ms ? new Date(ms).toLocaleString() : '尚未同步'}`);
+    } else {
+      console.log(`[Bridge] 端口 ${config.bridgePort} 响应异常（HTTP ${res.status}）`);
+    }
+  } catch {
+    console.log(`[Bridge] 未运行（http://${config.bridgeHost}:${config.bridgePort} 无响应）`);
+  }
+}
+
+function cmdToken(config) {
+  const token = ensureBridgeToken(config.tokenPath);
+  console.log(token);
 }
 
 const args = process.argv.slice(2);
@@ -116,8 +156,13 @@ if (command === 'scan') {
 } else if (command === 'report') {
   cmdReport(config, { openBrowser: !noOpen });
 } else if (command === 'status') {
+  await cmdBridgeStatus(config);
   cmdStatus(config);
+} else if (command === 'bridge') {
+  startBridgeDaemon(config);
+} else if (command === 'token') {
+  cmdToken(config);
 } else {
-  console.log('用法: node src/cli.mjs <report|scan|status> [--no-open]');
+  console.log('用法: node src/cli.mjs <report|scan|status|bridge|token> [--no-open]');
   process.exitCode = 1;
 }

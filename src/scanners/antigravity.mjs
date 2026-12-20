@@ -39,16 +39,20 @@ function findTranscriptFiles(brainDir) {
 
 function defaultState(convId) {
   return {
+    version: 2,
+    anchor: null,
     lineCount: 0,
     sessionHash: shortHash(`session:${SOURCE}:${convId}`, 24),
   };
 }
 
 function parseSavedState(rawState, convId) {
-  if (!rawState) return defaultState(convId);
+  if (!rawState) return null;
   try {
     const parsed = JSON.parse(rawState);
     return {
+      version: parsed.version,
+      anchor: parsed.anchor ?? null,
       lineCount: nonNegInt(parsed.lineCount),
       sessionHash:
         typeof parsed.sessionHash === 'string'
@@ -56,8 +60,18 @@ function parseSavedState(rawState, convId) {
           : shortHash(`session:${SOURCE}:${convId}`, 24),
     };
   } catch {
-    return defaultState(convId);
+    return null;
   }
+}
+
+// Re-key only records that are still present in readable logs. A copied
+// prefix can have multiple legacy IDs but only one canonical event.
+function migrateEvent(db, table) {
+  const move = db.prepare("UPDATE OR IGNORE " + table + " SET id=? WHERE id=? AND source='gemini_antigravity'");
+  const removeCopy = db.prepare("DELETE FROM " + table + " WHERE id=? AND source='gemini_antigravity' AND EXISTS (SELECT 1 FROM " + table + " WHERE id=? AND source='gemini_antigravity')");
+  return (oldId, id) => {
+    if (oldId !== id && !move.run(id, oldId).changes) removeCopy.run(oldId, id);
+  };
 }
 
 function processRecords(records, fileHash, state, stmts) {
@@ -73,7 +87,11 @@ function processRecords(records, fileHash, state, stmts) {
       const at = parseTimestampMs(obj.created_at);
       if (at === null) continue;
       const key = obj.step_index != null ? `step:${obj.step_index}` : `line:${lineIdx}`;
-      const turnId = shortHash(`${SOURCE}:${fileHash}:turn:${key}`, 32);
+      const legacy = shortHash(`${SOURCE}:${fileHash}:turn:${key}`, 32);
+      // Match full user events, never just two inputs in the same second.
+      const turnId = shortHash(JSON.stringify([SOURCE, 'turn', key, obj]), 32);
+      state.anchor = turnId;
+      stmts.migrateTurn(legacy, turnId);
       const info = stmts.insertTurn.run(turnId, at, PROVIDER, SOURCE, state.sessionHash, null);
       turnsAdded += Number(info.changes ?? 0);
       continue;
@@ -90,7 +108,11 @@ function processRecords(records, fileHash, state, stmts) {
 
       const model = typeof obj.model === 'string' && obj.model ? obj.model : null;
       const key = obj.step_index != null ? `step:${obj.step_index}` : `line:${lineIdx}`;
-      const rowId = shortHash(`${SOURCE}:${fileHash}:tok:${key}`, 32);
+      const legacy = shortHash(`${SOURCE}:${fileHash}:tok:${key}`, 32);
+      // Branches can change non-usage metadata on their last shared step.
+      const rowId = shortHash(JSON.stringify([SOURCE, 'tok', state.anchor ?? fileHash,
+        key, at, model, inputUncached, inputCached, output]), 32);
+      stmts.migrateUsage(legacy, rowId);
       const info = stmts.insertTokenUsage.run(
         rowId,
         at,
@@ -129,10 +151,14 @@ export function scanAntigravityLogs(db, brainDir) {
   result.filesFound = files.length;
 
   const stmts = createStatements(db);
+  stmts.migrateTurn = migrateEvent(db, 'turns');
+  stmts.migrateUsage = migrateEvent(db, 'token_usage');
 
   for (const file of files) {
     const fileHash = sha256Hex(`file:${SOURCE}:${file.relPath}`);
-    const cursor = stmts.getCursor.get(fileHash);
+    const saved = stmts.getCursor.get(fileHash);
+    // Replay pre-2.1 files once, including previously unchanged files.
+    const cursor = saved && parseSavedState(saved.state, file.convId)?.version === 2 ? saved : null;
 
     let stat;
     try {
@@ -165,7 +191,7 @@ export function scanAntigravityLogs(db, brainDir) {
 
     const state = readResult.reset
       ? defaultState(file.convId)
-      : parseSavedState(cursor?.state, file.convId);
+      : parseSavedState(cursor?.state, file.convId) ?? defaultState(file.convId);
 
     const added = runInTransaction(db, () => {
       const counts = processRecords(readResult.records, fileHash, state, stmts);

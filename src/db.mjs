@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 3;
 
 export function openDatabase(dbPath, { readonly = false } = {}) {
   if (!readonly && dbPath !== ':memory:') {
@@ -84,6 +84,38 @@ function migrateDatabase(db) {
       COMMIT;
     `);
   }
+
+  if (currentVersion < 2) {
+    db.exec(`
+      BEGIN;
+
+      CREATE TABLE IF NOT EXISTS sync_runs (
+        id TEXT PRIMARY KEY,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('gpt_web', 'gemini_web')),
+        status TEXT NOT NULL CHECK (status IN ('ok', 'auth_required', 'error')),
+        turns_added INTEGER NOT NULL DEFAULT 0 CHECK (turns_added >= 0),
+        turns_seen INTEGER NOT NULL DEFAULT 0 CHECK (turns_seen >= 0),
+        skipped_non_turns INTEGER NOT NULL DEFAULT 0 CHECK (skipped_non_turns >= 0),
+        lookback_days INTEGER NOT NULL DEFAULT 0 CHECK (lookback_days >= 0),
+        error_code TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sync_runs_source_finished ON sync_runs(source, finished_at);
+
+      PRAGMA user_version = 2;
+      COMMIT;
+    `);
+  }
+  if (currentVersion < 3) {
+    db.exec(`
+      BEGIN;
+      ALTER TABLE sync_runs ADD COLUMN coverage_checked INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 3;
+      COMMIT;
+    `);
+  }
 }
 
 export function createStatements(db) {
@@ -111,6 +143,12 @@ export function createStatements(db) {
         mtime = excluded.mtime,
         file_size = excluded.file_size,
         state = excluded.state
+    `),
+    insertSyncRun: db.prepare(`
+      INSERT OR REPLACE INTO sync_runs (
+        id, started_at, finished_at, source, status,
+        turns_added, turns_seen, skipped_non_turns, lookback_days, error_code, coverage_checked
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
   };
 }

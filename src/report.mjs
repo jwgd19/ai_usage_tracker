@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { extractHourlyDataset } from './aggregate.mjs';
+import { extractHourlyDataset, aggregateBuckets, floorToLocalBucket, stepLocalBucket, getRangeBounds } from './aggregate.mjs';
 
 function formatDirTimestamp(ms) {
   const d = new Date(ms);
@@ -837,10 +837,10 @@ export function renderReportHtml(dataset) {
       <div class="panel-card">
         <h3>统计口径与透明说明</h3>
         <ul class="notes-list">
-          <li><strong>仅覆盖本机电脑</strong>：手机 App、其他电脑或无痕窗口的使用不在本统计范围内。</li>
-          <li><strong>交互次数口径</strong>：统一按用户主动发起的对话轮次（User Turns）计数，不将 Agent 内部工具调用或子代理步骤混算为用户交互。</li>
-          <li><strong>Token 口径诚实原则</strong>：仅展示有本地精确日志的编程端（GPT Codex vs Gemini Antigravity）；网页端无精确 Token，绝不估算。</li>
-          <li><strong>覆盖缺口与多标签</strong>：网页扩展未接入或离线期间记为覆盖缺口（不伪造为 0）；同一网页对话多标签同开时按监测到的生成轮次统计。</li>
+          <li><strong>覆盖范围</strong>：编程端（Codex / Antigravity）读取本机日志；网页/手机端（GPT Web &amp; App / Gemini Web &amp; App）通过扩展周期同步账号活动时间戳，覆盖电脑网页与手机 App。</li>
+          <li><strong>交互次数口径</strong>：统一按用户主动发起的对话轮次（User Turns）计数，自动排除 Agent 内部工具调用、子代理步骤及反馈管理事件（如 Cleared previous feedback）。</li>
+          <li><strong>Token 口径诚实原则</strong>：仅展示有本地精确日志的编程端（GPT Codex vs Gemini Antigravity）；网页与手机端无精确 Token，绝不估算。</li>
+          <li><strong>隐私零留存</strong>：所有同步仅传递不可逆哈希与时间戳，绝不采集或落盘对话正文、提示词、标题、URL 或 Cookie。</li>
         </ul>
         <div class="status-strip" id="statusStrip"></div>
       </div>
@@ -917,109 +917,30 @@ export function renderReportHtml(dataset) {
         return ((part / total) * 100).toFixed(1) + '%';
       }
 
-      function floorToLocalBucket(ms, bucketKey) {
-        const d = new Date(ms);
-        if (bucketKey === '1h') { d.setMinutes(0, 0, 0); return d.getTime(); }
-        if (bucketKey === '6h') { d.setHours(Math.floor(d.getHours() / 6) * 6, 0, 0, 0); return d.getTime(); }
-        if (bucketKey === '1d') { d.setHours(0, 0, 0, 0); return d.getTime(); }
-        d.setHours(0, 0, 0, 0);
-        const day = d.getDay();
-        d.setDate(d.getDate() + (day === 0 ? -6 : 1 - day));
-        return d.getTime();
-      }
+      const HOUR_MS = 3600000;
+      ${floorToLocalBucket.toString()}
+      ${stepLocalBucket.toString()}
+      ${getRangeBounds.toString()}
+      ${aggregateBuckets.toString()}
 
-      function stepLocalBucket(ms, bucketKey) {
-        const d = new Date(ms);
-        if (bucketKey === '1h') { d.setHours(d.getHours() + 1); return d.getTime(); }
-        if (bucketKey === '6h') { d.setHours(d.getHours() + 6); return d.getTime(); }
-        if (bucketKey === '1d') { d.setDate(d.getDate() + 1); return d.getTime(); }
-        d.setDate(d.getDate() + 7);
-        return d.getTime();
+      function chartValues(row) {
+        const g = row.tokens.gpt_codex, m = row.tokens.gemini_antigravity;
+        return {
+          startMs: row.startMs, endMs: row.endMs,
+          gpt_web_hb: row.heartbeats?.gpt_web, gem_web_hb: row.heartbeats?.gemini_web,
+          gpt_codex_turns: row.turns.gpt_codex, gpt_web_turns: row.turns.gpt_web,
+          gem_agy_turns: row.turns.gemini_antigravity, gem_web_turns: row.turns.gemini_web,
+          gpt_total_turns: row.turns.gpt_total, gem_total_turns: row.turns.gemini_total,
+          gpt_uncached: g.uncached, gpt_cached: g.cached, gpt_output: g.output, gpt_reasoning: g.reasoning,
+          gem_uncached: m.uncached, gem_cached: m.cached, gem_output: m.output,
+          gpt_tokens_total: g.total, gpt_tokens_nocache: g.noCache,
+          gem_tokens_total: m.total, gem_tokens_nocache: m.noCache,
+        };
       }
 
       function aggregate() {
-        const endMs = Math.max(DATA.generatedAt, DATA.maxAt || DATA.generatedAt);
-        let startMs;
-        if (state.range === '7d') startMs = endMs - 7 * DAY_MS;
-        else if (state.range === '30d') startMs = endMs - 30 * DAY_MS;
-        else if (state.range === '90d') startMs = endMs - 90 * DAY_MS;
-        else startMs = DATA.minAt != null ? DATA.minAt : endMs - 30 * DAY_MS;
-
-        const firstStart = floorToLocalBucket(startMs, state.bucket);
-        const lastStart = floorToLocalBucket(endMs, state.bucket);
-
-        const buckets = [];
-        const indexMap = new Map();
-        let cur = firstStart;
-        let guard = 0;
-        while (cur <= lastStart && guard < 25000) {
-          const next = stepLocalBucket(cur, state.bucket);
-          indexMap.set(cur, buckets.length);
-          buckets.push({
-            startMs: cur,
-            endMs: next,
-            gpt_codex_turns: 0,
-            gpt_web_turns: 0,
-            gem_agy_turns: 0,
-            gem_web_turns: 0,
-            gpt_uncached: 0,
-            gpt_cached: 0,
-            gpt_output: 0,
-            gpt_reasoning: 0,
-            gem_uncached: 0,
-            gem_cached: 0,
-            gem_output: 0,
-            gpt_web_hb: 0,
-            gem_web_hb: 0,
-          });
-          cur = next;
-          guard++;
-        }
-
-        const rangeEnd = buckets.length ? buckets[buckets.length - 1].endMs : endMs;
-        for (const r of DATA.hourly) {
-          if (r[0] < firstStart || r[0] >= rangeEnd) continue;
-          const bStart = floorToLocalBucket(r[0], state.bucket);
-          const idx = indexMap.get(bStart);
-          if (idx === undefined) continue;
-          const b = buckets[idx];
-          b.gpt_codex_turns += r[1];
-          b.gpt_web_turns += r[2];
-          b.gem_agy_turns += r[3];
-          b.gem_web_turns += r[4];
-          b.gpt_uncached += r[5];
-          b.gpt_cached += r[6];
-          b.gpt_output += r[7];
-          b.gpt_reasoning += r[8];
-          b.gem_uncached += r[9];
-          b.gem_cached += r[10];
-          b.gem_output += r[11];
-          b.gpt_web_hb += r[12];
-          b.gem_web_hb += r[13];
-        }
-
-        const totals = {
-          gpt_codex_turns: 0, gpt_web_turns: 0, gem_agy_turns: 0, gem_web_turns: 0,
-          gpt_uncached: 0, gpt_cached: 0, gpt_output: 0, gpt_reasoning: 0,
-          gem_uncached: 0, gem_cached: 0, gem_output: 0,
-        };
-        for (const b of buckets) {
-          b.gpt_total_turns = b.gpt_codex_turns + b.gpt_web_turns;
-          b.gem_total_turns = b.gem_agy_turns + b.gem_web_turns;
-          b.gpt_tokens_total = b.gpt_uncached + b.gpt_cached + b.gpt_output;
-          b.gpt_tokens_nocache = b.gpt_uncached + b.gpt_output;
-          b.gem_tokens_total = b.gem_uncached + b.gem_cached + b.gem_output;
-          b.gem_tokens_nocache = b.gem_uncached + b.gem_output;
-          for (const k of Object.keys(totals)) totals[k] += b[k];
-        }
-        totals.gpt_total_turns = totals.gpt_codex_turns + totals.gpt_web_turns;
-        totals.gem_total_turns = totals.gem_agy_turns + totals.gem_web_turns;
-        totals.gpt_tokens_total = totals.gpt_uncached + totals.gpt_cached + totals.gpt_output;
-        totals.gpt_tokens_nocache = totals.gpt_uncached + totals.gpt_output;
-        totals.gem_tokens_total = totals.gem_uncached + totals.gem_cached + totals.gem_output;
-        totals.gem_tokens_nocache = totals.gem_uncached + totals.gem_output;
-
-        return { buckets, totals };
+        const { buckets, summary } = aggregateBuckets(DATA, { rangeKey: state.range, bucketKey: state.bucket });
+        return { buckets: buckets.map(chartValues), totals: chartValues(summary) };
       }
 
       function getSeriesConfig() {
@@ -1044,7 +965,7 @@ export function renderReportHtml(dataset) {
             { key: 'gpt_codex', label: 'GPT Codex', color: C.gptCodex, getter: (b) => b.gpt_codex_turns, placeholder: false },
             {
               key: 'gpt_web',
-              label: DATA.webConnected.gpt_web ? 'GPT Web Chat' : 'GPT Web（未接入）',
+              label: DATA.webConnected.gpt_web ? 'GPT Web & App' : 'GPT Web & App（未同步）',
               color: C.gptWeb,
               getter: (b) => b.gpt_web_turns,
               placeholder: !DATA.webConnected.gpt_web,
@@ -1052,7 +973,7 @@ export function renderReportHtml(dataset) {
             { key: 'gem_agy', label: 'Gemini Antigravity', color: C.gemAgy, getter: (b) => b.gem_agy_turns, placeholder: false },
             {
               key: 'gem_web',
-              label: DATA.webConnected.gemini_web ? 'Gemini Web Chat' : 'Gemini Web（未接入）',
+              label: DATA.webConnected.gemini_web ? 'Gemini Web & App' : 'Gemini Web & App（未同步）',
               color: C.gemWeb,
               getter: (b) => b.gem_web_turns,
               placeholder: !DATA.webConnected.gemini_web,
@@ -1073,9 +994,9 @@ export function renderReportHtml(dataset) {
         }
         return [
           { key: 'gpt_codex_tok', label: 'GPT Codex', color: C.gptCodex, getter: gptGetter, placeholder: false },
-          { key: 'gpt_web_tok', label: 'GPT Web（无精确 Token）', color: C.gptWeb, getter: () => 0, placeholder: true },
+          { key: 'gpt_web_tok', label: 'GPT Web & App（无精确 Token）', color: C.gptWeb, getter: () => 0, placeholder: true },
           { key: 'gem_agy_tok', label: 'Gemini Antigravity', color: C.gemAgy, getter: gemGetter, placeholder: false },
-          { key: 'gem_web_tok', label: 'Gemini Web（无精确 Token）', color: C.gemWeb, getter: () => 0, placeholder: true },
+          { key: 'gem_web_tok', label: 'Gemini Web & App（无精确 Token）', color: C.gemWeb, getter: () => 0, placeholder: true },
         ];
       }
 
@@ -1097,14 +1018,14 @@ export function renderReportHtml(dataset) {
 
         const gptWebVal = DATA.webConnected.gpt_web
           ? '<span class="val">' + formatNumber(totals.gpt_web_turns) + ' 次</span>'
-          : '<span class="muted-tag">尚未接入插件</span>';
+          : '<span class="muted-tag">待同步</span>';
         const gemWebVal = DATA.webConnected.gemini_web
           ? '<span class="val">' + formatNumber(totals.gem_web_turns) + ' 次</span>'
-          : '<span class="muted-tag">尚未接入插件</span>';
+          : '<span class="muted-tag">待同步</span>';
 
         document.getElementById('gptSubgrid').innerHTML =
           '<div class="kpi-subitem"><span>Codex 交互</span><span class="val">' + formatNumber(totals.gpt_codex_turns) + ' 次</span></div>' +
-          '<div class="kpi-subitem"><span>Web 交互</span>' + gptWebVal + '</div>' +
+          '<div class="kpi-subitem"><span>Web &amp; App</span>' + gptWebVal + '</div>' +
           '<div class="kpi-subitem"><span>总 Token</span><span class="val">' + formatCompact(totals.gpt_tokens_total) + '</span></div>' +
           '<div class="kpi-subitem"><span>不含缓存</span><span class="val">' + formatCompact(totals.gpt_tokens_nocache) + '</span></div>' +
           '<div class="kpi-subitem"><span>缓存读取</span><span class="val">' + formatCompact(totals.gpt_cached) + '</span></div>' +
@@ -1112,7 +1033,7 @@ export function renderReportHtml(dataset) {
 
         document.getElementById('gemSubgrid').innerHTML =
           '<div class="kpi-subitem"><span>Antigravity 交互</span><span class="val">' + formatNumber(totals.gem_agy_turns) + ' 次</span></div>' +
-          '<div class="kpi-subitem"><span>Web 交互</span>' + gemWebVal + '</div>' +
+          '<div class="kpi-subitem"><span>Web &amp; App</span>' + gemWebVal + '</div>' +
           '<div class="kpi-subitem"><span>总 Token</span><span class="val">' + formatCompact(totals.gem_tokens_total) + '</span></div>' +
           '<div class="kpi-subitem"><span>不含缓存</span><span class="val">' + formatCompact(totals.gem_tokens_nocache) + '</span></div>' +
           '<div class="kpi-subitem"><span>缓存读取</span><span class="val">' + formatCompact(totals.gem_cached) + '</span></div>' +
@@ -1131,9 +1052,22 @@ export function renderReportHtml(dataset) {
         const el = document.getElementById('noticeBanner');
         const parts = [];
         if (state.metric === 'tokens') {
-          parts.push('网页端（GPT Web / Gemini Web）无精确 Token 日志，本报告不做字数或额度估算；Token 曲线仅统计编程端精确日志（Codex vs Antigravity）。');
+          parts.push('网页与手机端（GPT / Gemini Web & App）无精确 Token 日志，本报告不做字数或额度估算；Token 曲线仅统计编程端精确日志（Codex vs Antigravity）。');
         } else if (!DATA.webConnected.gpt_web && !DATA.webConnected.gemini_web) {
-          parts.push('当前为 V1 纯本地日志模式：已精确统计 GPT Codex 与 Gemini Antigravity；两条网页端（GPT Web / Gemini Web）将在 V2 接入浏览器扩展后自动点亮。');
+          parts.push('尚未同步网页/手机端数据：请在 Chrome 加载 extension/ 扩展并点一次「立即同步」，即可把 GPT 与 Gemini 网页及手机 App 交互轮次合入此图。');
+        }
+        if (state.metric === 'turns') {
+          for (const [key, label] of [['gpt_web','GPT'], ['gemini_web','Gemini']]) {
+            const info = DATA.webSync?.[key];
+            if (info?.lastStatus && info.lastStatus !== 'ok') {
+              parts.push(label + ' 网页端最近同步' + (info.lastStatus === 'auth_required' ? '需要重新登录' :
+                info.lastError?.startsWith('partial_') ? '仅部分完成' : '失败') + '，数据可能不完整。');
+            } else if (info?.lastStatus === 'ok' && !info.verified) {
+              parts.push(label + ' 网页端历史覆盖范围未经验证。');
+            } else if (info?.lastSyncAt && DATA.generatedAt - info.lastSyncAt > 8 * DAY_MS) {
+              parts.push(label + ' 网页端已超过 8 天未同步。');
+            }
+          }
         }
         if (parts.length > 0) {
           el.textContent = parts.join(' ');
@@ -1237,13 +1171,15 @@ export function renderReportHtml(dataset) {
 
         let html = defs;
 
-        // If web extension IS connected, mark buckets without any web heartbeat as subtle gap band
-        if (state.metric === 'turns' && (DATA.webConnected.gpt_web || DATA.webConnected.gemini_web)) {
+        // Only draw heartbeat gap bands if heartbeat telemetry is actually in use
+        const hasHeartbeatMode =
+          DATA.sourceCounts.gpt_web.heartbeats > 0 || DATA.sourceCounts.gemini_web.heartbeats > 0;
+        if (state.metric === 'turns' && hasHeartbeatMode) {
           const bw = plotW / Math.max(1, n);
           for (let i = 0; i < n; i++) {
             const b = buckets[i];
-            const missingGpt = DATA.webConnected.gpt_web && b.gpt_web_hb === 0 && b.gpt_web_turns === 0;
-            const missingGem = DATA.webConnected.gemini_web && b.gem_web_hb === 0 && b.gem_web_turns === 0;
+            const missingGpt = DATA.sourceCounts.gpt_web.heartbeats > 0 && b.gpt_web_hb === 0 && b.gpt_web_turns === 0;
+            const missingGem = DATA.sourceCounts.gemini_web.heartbeats > 0 && b.gem_web_hb === 0 && b.gem_web_turns === 0;
             if (missingGpt || missingGem) {
               const rx = state.chartType === 'bar' ? pad.left + i * bw : Math.max(pad.left, xForIndex(i) - bw / 2);
               html += '<rect x="' + rx.toFixed(1) + '" y="' + pad.top + '" width="' + Math.max(2, bw).toFixed(1) + '" height="' + plotH + '" fill="url(#gapStripe)" opacity="0.6"/>';
@@ -1375,10 +1311,10 @@ export function renderReportHtml(dataset) {
           let noteHtml = '';
           if (state.metric === 'tokens') {
             noteHtml = '<div class="tooltip-note">Codex 缓存 ' + formatCompact(b.gpt_cached) + ' · Antigravity 缓存 ' + formatCompact(b.gem_cached) + '</div>';
-          } else if (DATA.webConnected.gpt_web || DATA.webConnected.gemini_web) {
+          } else if (hasHeartbeatMode) {
             const gaps = [];
-            if (DATA.webConnected.gpt_web && b.gpt_web_hb === 0 && b.gpt_web_turns === 0) gaps.push('GPT Web');
-            if (DATA.webConnected.gemini_web && b.gem_web_hb === 0 && b.gem_web_turns === 0) gaps.push('Gemini Web');
+            if (DATA.sourceCounts.gpt_web.heartbeats > 0 && b.gpt_web_hb === 0 && b.gpt_web_turns === 0) gaps.push('GPT Web');
+            if (DATA.sourceCounts.gemini_web.heartbeats > 0 && b.gem_web_hb === 0 && b.gem_web_turns === 0) gaps.push('Gemini Web');
             if (gaps.length) noteHtml = '<div class="tooltip-note">网页覆盖缺口：' + gaps.join(' / ') + '</div>';
           }
 
@@ -1424,11 +1360,20 @@ export function renderReportHtml(dataset) {
         }
 
         const sc = DATA.sourceCounts;
+        const ws = DATA.webSync || { gpt_web: {}, gemini_web: {} };
+        const fmtSync = (info, turns) => {
+          if (info && info.lastSyncAt) {
+            return formatNumber(turns) + ' 轮 · 上次成功 ' + formatDateTime(info.lastSyncAt);
+          }
+          if (info?.lastStatus) return formatNumber(turns) + ' 轮 · 尚未完整同步';
+          if (turns > 0) return formatNumber(turns) + ' 轮';
+          return '待同步';
+        };
         const chips = [
           { name: 'GPT Codex', color: 'var(--gpt-codex)', text: formatNumber(sc.gpt_codex.turns) + ' 轮 / ' + formatNumber(sc.gpt_codex.tokenRows) + ' 条 Token' },
           { name: 'Gemini Antigravity', color: 'var(--gem-agy)', text: formatNumber(sc.gemini_antigravity.turns) + ' 轮 / ' + formatNumber(sc.gemini_antigravity.tokenRows) + ' 条 Token' },
-          { name: 'GPT Web', color: 'var(--gpt-web)', text: DATA.webConnected.gpt_web ? formatNumber(sc.gpt_web.turns) + ' 轮' : 'V2 待接入' },
-          { name: 'Gemini Web', color: 'var(--gem-web)', text: DATA.webConnected.gemini_web ? formatNumber(sc.gemini_web.turns) + ' 轮' : 'V2 待接入' },
+          { name: 'GPT Web & App', color: 'var(--gpt-web)', text: fmtSync(ws.gpt_web, sc.gpt_web.turns) },
+          { name: 'Gemini Web & App', color: 'var(--gem-web)', text: fmtSync(ws.gemini_web, sc.gemini_web.turns) },
         ];
         document.getElementById('statusStrip').innerHTML = chips
           .map((c) => '<span class="status-chip"><span class="dot" style="background:' + c.color + '"></span>' + c.name + '：' + c.text + '</span>')
@@ -1494,8 +1439,14 @@ export function generateReportFile(db, exportsDir, { nowMs = Date.now() } = {}) 
   const reportPath = path.join(reportDir, 'report.html');
   fs.writeFileSync(reportPath, html, 'utf8');
 
+  const latestDir = path.join(exportsDir, 'latest');
+  fs.mkdirSync(latestDir, { recursive: true });
+  const latestReportPath = path.join(latestDir, 'report.html');
+  fs.writeFileSync(latestReportPath, html, 'utf8');
+
   return {
     reportPath,
+    latestReportPath,
     dataset,
   };
 }

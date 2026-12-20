@@ -4,6 +4,7 @@
 *.sqlite-shm
 *.sqlite*
 *.token
+*.pid
 *.csv
 *.log
 /exports/

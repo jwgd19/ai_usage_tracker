@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Usage Tracker Sync</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --gpt: #0d9488;
+      --gpt-soft: rgba(13, 148, 136, 0.10);
+      --gem: #6366f1;
+      --gem-soft: rgba(99, 102, 241, 0.10);
+      --warn: #d97706;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 360px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 14px;
+      font-size: 12.5px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--gpt); border-color: rgba(13,148,136,0.35); background: var(--gpt-soft); }
+    .badge.warn { color: var(--warn); border-color: rgba(217,119,6,0.35); background: rgba(217,119,6,0.1); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      margin-bottom: 10px;
+    }
+    .status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--border);
+      gap: 8px;
+    }
+    .status-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .status-row:first-child { padding-top: 0; }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      margin-right: 6px;
+    }
+    .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: linear-gradient(135deg, var(--gpt), var(--gem));
+      color: #fff;
+      border: none;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+      margin-top: 8px;
+    }
+    label:first-child { margin-top: 0; }
+    input[type="text"], input[type="password"], input[type="number"] {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 12px;
+      background: #fff;
+      color: var(--text);
+    }
+    .row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 9px;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .preview {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+      word-break: break-all;
+    }
+    .msg {
+      font-size: 11.5px;
+      color: var(--muted);
+      min-height: 16px;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">AI Usage Tracker</div>
+    <span class="badge" id="bridgeBadge">检查中...</span>
+  </div>
+
+  <div class="btn-row">
+    <button class="primary" id="syncBtn" type="button">立即同步并更新报告</button>
+    <button id="sync90Btn" type="button">回溯 90 天</button>
+  </div>
+
+  <div class="btn-row">
+    <button id="gem90Btn" type="button" style="width:100%">仅 Gemini 回溯 90 天</button>
+  </div>
+  <div class="sub">单独回溯会打开前台活动页，完成后自动关闭。</div>
+  <div class="sub" id="gemDiag" style="overflow-wrap:anywhere" aria-live="polite"></div>
+
+  <div class="card">
+    <div class="status-row">
+      <div>
+        <div><span class="dot" style="background: var(--gpt)"></span><strong>GPT Web &amp; App</strong></div>
+        <div class="sub" id="gptStatus">尚未同步</div>
+      </div>
+      <div id="gptCount" style="font-weight:700;font-variant-numeric:tabular-nums">--</div>
+    </div>
+    <div class="status-row">
+      <div>
+        <div><span class="dot" style="background: var(--gem)"></span><strong>Gemini Web &amp; App</strong></div>
+        <div class="sub" id="gemStatus">尚未同步</div>
+      </div>
+      <div id="gemCount" style="font-weight:700;font-variant-numeric:tabular-nums">--</div>
+    </div>
+    <div class="sub" id="queueInfo" style="margin-top:6px;display:none"></div>
+  </div>
+
+  <div class="card">
+    <div class="row-2">
+      <div>
+        <label for="portInput">本机端口 (127.0.0.1)</label>
+        <input id="portInput" type="number" min="1024" max="65535" value="47831" />
+      </div>
+      <div>
+        <label for="googleIdxInput">Google 账号索引 (/u/N/)</label>
+        <input id="googleIdxInput" type="number" min="0" max="20" value="0" />
+      </div>
+    </div>
+    <div class="preview" id="geminiUrlPreview">目标页：myactivity.google.com/u/0/product/gemini</div>
+
+    <label for="tokenInput">本机鉴权密钥（双击 WebToken.cmd 复制）</label>
+    <input id="tokenInput" type="password" placeholder="粘贴 64 位十六进制密钥" />
+
+    <label class="check-row">
+      <input id="autoSyncCheck" type="checkbox" checked />
+      <span>每周自动同步一次（满 7 天自动更新）</span>
+    </label>
+
+    <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+      <button id="saveBtn" type="button">保存配置并测试连接</button>
+    </div>
+    <div class="msg" id="feedbackMsg"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
